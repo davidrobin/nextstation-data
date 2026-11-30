@@ -114,10 +114,14 @@ class Registry:
     def _key(self, lat, lon):
         return (int(lat // self.CELL), int(lon // self.CELL))
 
-    def resolve(self, sid, name, lat, lon):
-        """Returns the station identifier (an existing station within MERGE_DIST, otherwise sid)."""
+    def find(self, sid, lat, lon):
+        """Identifier of the existing station for this stop (same id or within MERGE_DIST), else None."""
         if sid in self.stations:
             return sid
+        best = self._nearest(lat, lon)
+        return best[0] if best else None
+
+    def _nearest(self, lat, lon):
         ki, kj = self._key(lat, lon)
         best = None
         for i in range(ki - 1, ki + 2):
@@ -127,6 +131,14 @@ class Registry:
                     d = hav((lat, lon), (s["lat"], s["lon"]))
                     if d < MERGE_DIST and (best is None or d < best[1]):
                         best = (other, d)
+        return best
+
+    def resolve(self, sid, name, lat, lon):
+        """Returns the station identifier (an existing station within MERGE_DIST, otherwise sid)."""
+        if sid in self.stations:
+            return sid
+        ki, kj = self._key(lat, lon)
+        best = self._nearest(lat, lon)
         if best:
             if UIC_RE.fullmatch(sid) and sid != best[0]:
                 self.aliases[best[0]].add(sid)
@@ -608,7 +620,71 @@ def idfm_lines(path, reg):
                               "days": calendar.get(m.get("service_id"), set()), "stops": tstops})
         attach_trips(lines[-1], trips)
         print("  %-8s %5d circulations, %5d rattachées" % (short, len(trips), len(lines[-1]["_trips"])))
-    return lines
+
+    # Lines served by each stop (and by each stop zone), for the transfer times
+    stop_lines = defaultdict(set)
+    for rid, counted in raw.items():
+        lid = IDFM_LINES[routes[rid][0]][0]
+        for p in counted:
+            for s in p:
+                stop_lines[s].add(lid)
+                stop_lines[stops[s][0]].add(lid)
+    transfers = idfm_transfers(z, stops, stop_lines, reg)
+    return lines, transfers
+
+
+MAX_TRANSFER = 30 * 60   # longer GTFS transfer times are ignored (data errors)
+
+
+def idfm_transfers(z, stops, stop_lines, reg):
+    """Minimum transfer times within a station, from the IDFM transfers.txt.
+
+    Returns {station: {"t": s, "p": {"LINE1|LINE2": s}}}: "p" per pair of lines (identifiers
+    sorted, the same line twice for a change between two trains of that line), "t" = median of
+    the station's pairs, used by the app for a pair not given (TER, among others).
+    Only transfers between two stops of the same station (same identifier once merged) count:
+    changes between neighboring stations are not part of the journeys yet."""
+    name = zip_member(z, "transfers.txt", required=False)
+    if not name:
+        print("  ⚠︎ transfers.txt absent du GTFS IDFM : pas de temps de correspondance")
+        return {}
+
+    def station(stop_id):
+        if stop_id not in stops:
+            return None
+        area, _name, lat, lon = stops[stop_id]
+        return reg.find(area, lat, lon)
+
+    pairs = defaultdict(lambda: defaultdict(list))   # {station: {"A|B": [s…]}}
+    for r in read_csv(z, name):
+        if (r.get("transfer_type") or "0") not in ("0", "1", "2"):
+            continue
+        try:
+            secs = int(float(r.get("min_transfer_time") or ""))
+        except ValueError:
+            continue
+        a, b = r.get("from_stop_id") or "", r.get("to_stop_id") or ""
+        if not 0 <= secs <= MAX_TRANSFER or not stop_lines.get(a) or not stop_lines.get(b):
+            continue
+        sa, sb = station(a), station(b)
+        if sa is None or sa != sb:
+            continue
+        for la in stop_lines[a]:
+            for lb in stop_lines[b]:
+                pairs[sa]["|".join(sorted((la, lb)))].append(secs)
+
+    def median(v):
+        v = sorted(v)
+        return v[len(v) // 2]
+
+    out = {}
+    for sid, by_pair in pairs.items():
+        p = {k: median(v) for k, v in sorted(by_pair.items())}
+        # Default for the station: changes between two different lines (a change between two
+        # trains of the same line is often on the same platform), else all pairs
+        between = [v for k, v in p.items() if len(set(k.split("|"))) == 2]
+        out[sid] = {"t": median(between or list(p.values())), "p": p}
+    return out
 
 
 def build_timetables(lines, ndays):
@@ -891,7 +967,7 @@ def main():
     print("→ Lecture du GTFS SNCF (TER)…")
     ter = sncf_lines(sncf, reg)
     print("→ Lecture du GTFS IDFM (RER, Transilien)… (peut prendre une minute)")
-    idf = idfm_lines(idfm, reg)
+    idf, transfers = idfm_lines(idfm, reg)
 
     lines = idf + sorted(ter, key=lambda l: (l["group"], l["name"]))
     n_alias = attach_uic_aliases(lines, reg)
@@ -913,11 +989,14 @@ def main():
     for st in urban["stations"]:
         if st["name"].startswith(("Châtelet", "Montparnasse", "La Défense", "Porte de Versailles")):
             print("    ·", {k: v for k, v in st.items() if k != "quais"}, len(st["quais"]), "quais")
+    served = {s["id"] for l in lines for b in l["branches"] for s in b["stations"] if s.get("stop", True)}
     catalog = {
         "version": 2,
         "source": "Horaires théoriques IDFM et SNCF (GTFS) · Tracé : SNCF Réseau (ODbL)",
         "lines": lines,
         "urban": urban,
+        # Minimum transfer times per station (IDFM), for the journeys
+        "transfers": {sid: transfers[sid] for sid in sorted(transfers) if sid in served},
     }
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump(catalog, f, ensure_ascii=False, indent=1)
@@ -931,6 +1010,7 @@ def main():
     print("\n✓ %d lignes, %d gares → %s" % (len(lines), n_st, args.out))
     print("✓ identifiants IDFM (temps réel PRIM) pour %d arrêts de branche" % n_refs)
     print("✓ codes UIC secondaires (temps réel SNCF) pour %d arrêts de branche" % n_alias)
+    print("✓ temps de correspondance pour %d gares (IDFM)" % len(catalog["transfers"]))
     n_tr = sum(len(t["trips"]) for t in timetables["lines"].values())
     print("✓ %d circulations du %s au %s → %s (%d Ko)" % (
         n_tr, timetables["from"], timetables["to"], tt_path, os.path.getsize(tt_path) // 1024))
